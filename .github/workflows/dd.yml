@@ -1,0 +1,94 @@
+name: Extract boot from OPPO/realme OTA
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Firmware version (label only)'
+        required: true
+      url:
+        description: 'Gate URL (downloadCheck) or signed CDN URL'
+        required: true
+
+jobs:
+  boot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq aria2 python3-pip
+          pip install -q protobuf
+
+      - name: Resolve URL and download OTA
+        shell: bash
+        run: |
+          URL="${{ inputs.url }}"
+          if [[ "$URL" == *"downloadCheck"* ]]; then
+            LOC=$(curl -sS -I -H 'userId: oplus-ota|16002018' \
+              -H 'User-Agent: Dalvik/2.1.0 (Linux; Android 16)' \
+              -H 'Accept: */*' -H 'Accept-Encoding: identity' "$URL" \
+              | awk 'tolower($1)=="location:" {sub(/\r$/,"",$2); print $2}')
+            [ -n "$LOC" ] || { echo "Gate did not redirect"; exit 1; }
+            URL="$LOC"
+          fi
+          echo "Resolved: ${URL:0:120}"
+          aria2c "$URL" -x16 -s16 -k1M -o ota.zip
+          ls -lh ota.zip
+
+      - name: Extract boot + init_boot from payload.bin
+        shell: bash
+        run: |
+          curl -sSL -o update_metadata_pb2.py \
+            https://raw.githubusercontent.com/vm03/payload_dumper/master/update_metadata_pb2.py
+          python3 - <<'PY'
+          import bz2, hashlib, lzma, struct, zipfile
+          import update_metadata_pb2 as um
+
+          z = zipfile.ZipFile('ota.zip')
+          f = z.open('payload.bin')
+          head = f.read(4096)
+          assert head[:4] == b'CrAU'
+          msz = struct.unpack('>Q', head[12:20])[0]
+          ssz = struct.unpack('>I', head[20:24])[0]
+          f.seek(24)
+          manifest = um.DeltaArchiveManifest.FromString(f.read(msz))
+          f.seek(24 + msz + ssz)
+          print('partitions:', len(manifest.partitions))
+
+          for name in ('boot', 'init_boot'):
+              part = next(p for p in manifest.partitions if p.partition_name == name)
+              out = bytearray(part.new_partition_info.size)
+              for op in part.operations:
+                  if op.type == 6:
+                      continue
+                  f.seek(op.data_offset)
+                  blob = f.read(op.data_length)
+                  if op.type == 8:
+                      data = lzma.decompress(blob, format=lzma.FORMAT_XZ)
+                  elif op.type == 1:
+                      data = bz2.decompress(blob)
+                  elif op.type == 0:
+                      data = blob
+                  else:
+                      raise RuntimeError(f'unsupported op {op.type}')
+                  pos = op.dst_extents[0].start_block * manifest.block_size
+                  out[pos:pos + len(data)] = data
+              digest = hashlib.sha256(out).hexdigest()
+              want = part.new_partition_info.hash.hex()
+              print(name, 'sha256', digest, 'MATCH' if digest == want else 'MISMATCH')
+              assert digest == want
+              with open(name + '.img', 'wb') as o:
+                  o.write(out)
+          PY
+          ls -lh boot.img init_boot.img
+
+      - name: Upload images
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-${{ inputs.version }}
+          path: |
+            boot.img
+            init_boot.img
