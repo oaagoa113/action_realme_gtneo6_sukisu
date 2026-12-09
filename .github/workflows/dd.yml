@@ -22,25 +22,40 @@ jobs:
       - name: 📦 Install tools
         run: |
           sudo apt-get update -qq
-          pip install -q remotezip protobuf
+          python3 -m venv .venv
+          .venv/bin/pip install -q -U protobuf remotezip
 
       - name: 🔄 Resolve gate and extract partitions
         shell: bash
         run: |
           URL="${{ inputs.url }}"
+          if [[ "$URL" == *"rms11.realme.net"* ]]; then
+            echo "ERROR: this direct URL is dead (403). Paste the downloadCheck gate URL instead."; exit 1
+          fi
           if [[ "$URL" == *"downloadCheck"* ]]; then
-            LOC=$(curl -sS -I -H 'userId: oplus-ota|16002018' \
-              -H 'User-Agent: Dalvik/2.1.0 (Linux; Android 16)' \
-              -H 'Accept: */*' -H 'Accept-Encoding: identity' "$URL" \
-              | awk 'tolower($1)=="location:" {sub(/\r$/,"",$2); print $2}')
-            [ -n "$LOC" ] || { echo "Gate did not redirect"; exit 1; }
+            for UA_NAME in 'Dalvik/2.1.0 (Linux; Android 16)' 'okhttp/3.12.12'; do
+              for METHOD in HEAD GET; do
+                ARGS=(-sS -D - -o /dev/null -H "User-Agent: $UA_NAME"
+                      -H 'userId: oplus-ota|16002018' -H 'Accept: */*' -H 'Accept-Encoding: identity')
+                [ "$METHOD" = GET ] && ARGS+=(-H 'Range: bytes=0-0')
+                HDRS=$(curl "${ARGS[@]}" "$URL")
+                LOC=$(echo "$HDRS" | awk 'tolower($1)=="location:" {sub(/\r$/,"",$2); print $2}')
+                if [ -n "$LOC" ]; then break 2; fi
+              done
+            done
+            if [ -z "$LOC" ]; then
+              echo "Gate did not redirect. Response:"
+              echo "$HDRS" | head -20
+              curl -sS -H "User-Agent: okhttp/3.12.12" -H 'userId: oplus-ota|16002018' "$URL" | head -c 500
+              exit 1
+            fi
             URL="$LOC"
           fi
           echo "Resolved: ${URL:0:120}"
           curl -sSL -o update_metadata_pb2.py \
             https://raw.githubusercontent.com/vm03/payload_dumper/master/update_metadata_pb2.py
 
-          python3 - "$URL" <<'PY'
+          .venv/bin/python - "$URL" <<'PY'
           import bz2, hashlib, lzma, struct, sys, urllib.request
           import update_metadata_pb2 as um
           from remotezip import RemoteZip
