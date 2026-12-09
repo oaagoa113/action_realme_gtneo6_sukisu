@@ -1,14 +1,17 @@
-name: Extract boot from OPPO/realme OTA
+name: Boot only (range extraction, no full OTA)
 
 on:
   workflow_dispatch:
     inputs:
-      version:
-        description: 'Firmware version (label only)'
-        required: true
       url:
         description: 'Gate URL (downloadCheck) or signed CDN URL'
         required: true
+        type: string
+      model:
+        description: 'Label for artifact name'
+        required: false
+        default: 'RMX3852'
+        type: string
 
 jobs:
   boot:
@@ -16,13 +19,12 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install tools
+      - name: 📦 Install tools
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq aria2 python3-pip
-          pip install -q protobuf
+          pip install -q remotezip protobuf
 
-      - name: Resolve URL and download OTA
+      - name: 🔄 Resolve gate and extract partitions
         shell: bash
         run: |
           URL="${{ inputs.url }}"
@@ -35,60 +37,64 @@ jobs:
             URL="$LOC"
           fi
           echo "Resolved: ${URL:0:120}"
-          aria2c "$URL" -x16 -s16 -k1M -o ota.zip
-          ls -lh ota.zip
-
-      - name: Extract boot + init_boot from payload.bin
-        shell: bash
-        run: |
           curl -sSL -o update_metadata_pb2.py \
             https://raw.githubusercontent.com/vm03/payload_dumper/master/update_metadata_pb2.py
-          python3 - <<'PY'
-          import bz2, hashlib, lzma, struct, zipfile
-          import update_metadata_pb2 as um
 
-          z = zipfile.ZipFile('ota.zip')
-          f = z.open('payload.bin')
-          head = f.read(4096)
-          assert head[:4] == b'CrAU'
-          msz = struct.unpack('>Q', head[12:20])[0]
-          ssz = struct.unpack('>I', head[20:24])[0]
-          f.seek(24)
-          manifest = um.DeltaArchiveManifest.FromString(f.read(msz))
-          f.seek(24 + msz + ssz)
+          python3 - "$URL" <<'PY'
+          import bz2, hashlib, lzma, struct, sys, urllib.request
+          import update_metadata_pb2 as um
+          from remotezip import RemoteZip
+
+          url = sys.argv[1]
+          UA = 'Dalvik/2.1.0 (Linux; Android 16)'
+
+          def get_range(start, length):
+              req = urllib.request.Request(url, headers={
+                  'Range': f'bytes={start}-{start + length - 1}',
+                  'User-Agent': UA, 'Accept-Encoding': 'identity'})
+              with urllib.request.urlopen(req, timeout=120) as r:
+                  assert r.status == 206, r.status
+                  d = r.read()
+                  assert len(d) == length, (len(d), length)
+                  return d
+
+          with RemoteZip(url, headers={'User-Agent': UA, 'Accept-Encoding': 'identity'}) as z:
+              off = z.getinfo('payload.bin').header_offset
+          head = get_range(off, 4096)
+          nl, el = struct.unpack('<HH', head[26:30])
+          local = 30 + nl + el
+          assert head[:4] == b'PK\x03\x04'
+          msz = struct.unpack('>Q', head[local+12:local+20])[0]
+          ssz = struct.unpack('>I', head[local+20:local+24])[0]
+          manifest = um.DeltaArchiveManifest.FromString(get_range(off + local + 24, msz))
+          payload = off + local + 24 + msz + ssz
           print('partitions:', len(manifest.partitions))
 
-          for name in ('boot', 'init_boot'):
-              part = next(p for p in manifest.partitions if p.partition_name == name)
-              out = bytearray(part.new_partition_info.size)
-              for op in part.operations:
+          for name in ('boot', 'init_boot', 'vendor_boot', 'recovery'):
+              p = next((x for x in manifest.partitions if x.partition_name == name), None)
+              if p is None:
+                  continue
+              out = bytearray(p.new_partition_info.size)
+              for op in p.operations:
                   if op.type == 6:
                       continue
-                  f.seek(op.data_offset)
-                  blob = f.read(op.data_length)
-                  if op.type == 8:
-                      data = lzma.decompress(blob, format=lzma.FORMAT_XZ)
-                  elif op.type == 1:
-                      data = bz2.decompress(blob)
-                  elif op.type == 0:
-                      data = blob
-                  else:
-                      raise RuntimeError(f'unsupported op {op.type}')
+                  if op.type not in (0, 1, 8):
+                      raise RuntimeError(f'op {op.type}')
+                  b = get_range(payload + op.data_offset, op.data_length)
+                  d = (lzma.decompress(b, format=lzma.FORMAT_XZ) if op.type == 8
+                       else bz2.decompress(b) if op.type == 1 else b)
                   pos = op.dst_extents[0].start_block * manifest.block_size
-                  out[pos:pos + len(data)] = data
-              digest = hashlib.sha256(out).hexdigest()
-              want = part.new_partition_info.hash.hex()
-              print(name, 'sha256', digest, 'MATCH' if digest == want else 'MISMATCH')
-              assert digest == want
-              with open(name + '.img', 'wb') as o:
-                  o.write(out)
+                  out[pos:pos + len(d)] = d
+              got = hashlib.sha256(out).hexdigest()
+              want = p.new_partition_info.hash.hex()
+              print(name, len(out), got, 'MATCH' if got == want else 'MISMATCH')
+              assert got == want
+              open(name + '.img', 'wb').write(out)
           PY
-          ls -lh boot.img init_boot.img
+          ls -lh *.img
 
-      - name: Upload images
+      - name: 📤 Upload images
         uses: actions/upload-artifact@v4
         with:
-          name: boot-${{ inputs.version }}
-          path: |
-            boot.img
-            init_boot.img
+          name: boot-${{ inputs.model }}
+          path: '*.img'
